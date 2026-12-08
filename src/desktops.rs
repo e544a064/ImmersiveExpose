@@ -13,6 +13,7 @@
 //! used instead (which does animate).
 
 use std::ffi::c_void;
+use std::rc::Rc;
 
 use crate::ffi::*;
 use crate::util::{from_wide, wide, GUID};
@@ -378,8 +379,8 @@ unsafe fn manager_count(mgr: *mut c_void) -> i32 {
 pub struct Desktops {
 	pub list: Vec<Desktop>,
 	pub current: usize,
-	pub vdm: Option<Vdm>,
-	instant: Option<InstantSwitcher>,
+	pub vdm: Option<Rc<Vdm>>,
+	instant: Option<Rc<InstantSwitcher>>,
 }
 
 impl Desktops {
@@ -425,8 +426,20 @@ impl Desktops {
 		Desktops {
 			list,
 			current,
-			vdm: Vdm::new(),
-			instant: InstantSwitcher::create(),
+			vdm: Vdm::new().map(Rc::new),
+			instant: InstantSwitcher::create().map(Rc::new),
+		}
+	}
+
+	/// A lightweight copy for each monitor overlay. The small desktop list and
+	/// the current snapshot are duplicated; the expensive COM managers are
+	/// shared through `Rc`, so an open only creates them once.
+	pub fn for_overlay(&self) -> Desktops {
+		Desktops {
+			list: self.list.clone(),
+			current: self.current,
+			vdm: self.vdm.clone(),
+			instant: self.instant.clone(),
 		}
 	}
 
@@ -562,7 +575,7 @@ impl Desktops {
 				return true;
 			}
 			if attempt == 0 {
-				self.instant = InstantSwitcher::create();
+				self.instant = InstantSwitcher::create().map(Rc::new);
 			}
 		}
 		false

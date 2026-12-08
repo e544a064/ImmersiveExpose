@@ -406,6 +406,13 @@ impl Drop for Dive {
 /// alias the `&mut App`.
 static IN_WNDPROC: AtomicBool = AtomicBool::new(false);
 
+/// Immutable inputs shared by every monitor's App during one overlay session.
+struct AppContext<'a> {
+	settings: &'a Settings,
+	gdiplus: bool,
+	desktops: &'a Desktops,
+}
+
 pub struct App {
 	hwnd: HWND,
 	screen: Rect,
@@ -976,6 +983,13 @@ pub fn run(settings: Settings, gate: Option<Gate>) -> Result<Open, String> {
 	}
 
 	let gdiplus = crate::wallpaper::Gdiplus::start();
+	// One desktop manager and one COM switcher for the whole session; every
+	// monitor gets a small snapshot of the list plus shared Rc handles.
+	let ctx = AppContext {
+		settings: &settings,
+		gdiplus: gdiplus.is_some(),
+		desktops: &desktops,
+	};
 	let mut apps: Vec<App> = Vec::with_capacity(monitors.len());
 	let mut hwnds: Vec<HWND> = Vec::with_capacity(monitors.len());
 	for (i, screen) in monitors.iter().enumerate() {
@@ -1010,8 +1024,7 @@ pub fn run(settings: Settings, gate: Option<Gate>) -> Result<Open, String> {
 			hwnd,
 			*screen,
 			dpi,
-			&settings,
-			gdiplus.is_some(),
+			&ctx,
 			windows,
 			view,
 		));
@@ -1135,17 +1148,18 @@ impl App {
 		hwnd: HWND,
 		screen: Rect,
 		dpi: f64,
-		settings: &Settings,
-		can_load_wallpaper: bool,
+		ctx: &AppContext<'_>,
 		windows: Vec<WinInfo>,
 		view: usize,
 	) -> App {
+		let settings = ctx.settings;
+		let can_load_wallpaper = ctx.gdiplus;
 		let geo = geometry(screen, dpi, settings.strip_w);
 		let (strip, container) = (geo.strip, geo.container);
 
-		let desktops = Desktops::load();
-		// The session picked one view for all monitors; clamp it in case the
-		// desktop list changed between its scan and this load.
+		let desktops = ctx.desktops.for_overlay();
+		// The session picked one view for all monitors; clamp it to the shared
+		// desktop snapshot.
 		let view = view.min(desktops.list.len().saturating_sub(1));
 		let desktop_count = desktops.list.len();
 		let mut app = App {
