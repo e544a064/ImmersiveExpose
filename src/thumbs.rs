@@ -49,9 +49,27 @@ pub struct Capture {
 	h: i32,
 }
 
+// GDI objects are process-wide and this object is moved to the UI thread only
+// after the worker has finished with it.
+unsafe impl Send for Capture {}
+
 impl Capture {
 	pub fn grab(hwnd: HWND) -> Option<Capture> {
 		unsafe {
+			// Do not call PrintWindow on a hung window: it has no timeout and
+			// would stall the whole (parallel) capture batch.
+			let mut ignored = 0usize;
+			if SendMessageTimeoutW(
+				hwnd,
+				WM_NULL,
+				0,
+				0,
+				SMTO_ABORTIFHUNG,
+				50,
+				&mut ignored,
+			) == 0 {
+				return None;
+			}
 			let mut r = RECT::default();
 			if GetWindowRect(hwnd, &mut r) == 0 {
 				return None;

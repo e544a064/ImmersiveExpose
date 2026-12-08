@@ -9,6 +9,8 @@
 use core::ffi::c_void;
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::mpsc;
+use std::thread;
 
 use crate::draw::THEME;
 use crate::ffi::*;
@@ -227,6 +229,10 @@ pub struct Wallpaper {
 	width: i32,
 	height: i32,
 }
+
+// GDI handles are process-wide and this object is only ever used by one thread
+// at a time: a worker prepares it, then hands ownership to the UI thread.
+unsafe impl Send for Wallpaper {}
 
 impl Wallpaper {
 	/// Load, lay out like the desktop does, dim once, and keep the pixels in a
@@ -513,6 +519,153 @@ pub fn cached(path: &str, width: i32, height: i32) -> Option<Rc<Wallpaper>> {
 		});
 	});
 	Some(image)
+}
+
+#[derive(Clone)]
+struct LoadKey {
+	path: String,
+	stamp: (u64, u64),
+	width: i32,
+	height: i32,
+	fit: Fit,
+}
+
+impl LoadKey {
+	fn matches(&self, entry: &CachedWallpaper) -> bool {
+		entry.path == self.path
+		&& entry.stamp == self.stamp
+		&& entry.width == self.width
+		&& entry.height == self.height
+		&& entry.fit == self.fit
+	}
+}
+
+/// One wallpaper decode request, usually one per desktop per monitor.
+pub struct Request {
+	pub path: String,
+	pub width: i32,
+	pub height: i32,
+}
+
+/// A wallpaper decode running on worker threads. `finish` collects the results
+/// into the main thread's cache; dropping it early still waits for the workers
+/// so GDI+ is never shut down underneath them.
+pub struct Preload {
+	rx: Option<mpsc::Receiver<(usize, Option<Wallpaper>)>>,
+	handles: Vec<thread::JoinHandle<()>>,
+	keys: Vec<LoadKey>,
+	finished: bool,
+}
+
+impl Preload {
+	/// Wait for every decode and insert the results into this thread's cache,
+	/// so the normal `cached` lookups immediately hit.
+	pub fn finish(mut self) {
+		if let Some(rx) = self.rx.take() {
+			for (i, loaded) in rx {
+				let Some(image) = loaded else {
+					continue;
+				};
+				let Some(key) = self.keys.get(i) else {
+					continue;
+				};
+				let image = Rc::new(image);
+				CACHE.with(|cache| {
+					let mut cache = cache.borrow_mut();
+					if cache.iter().any(|entry| key.matches(entry)) {
+						return;
+					}
+					if cache.len() >= MAX_CACHED {
+						cache.remove(0);
+					}
+					cache.push(CachedWallpaper {
+						path: key.path.clone(),
+						stamp: key.stamp,
+						width: key.width,
+						height: key.height,
+						fit: key.fit,
+						image,
+					});
+				});
+			}
+		}
+		for handle in self.handles.drain(..) {
+			let _ = handle.join();
+		}
+		self.finished = true;
+	}
+}
+
+impl Drop for Preload {
+	fn drop(&mut self) {
+		if self.finished {
+			return;
+		}
+		// The overhead of this path only matters when an open is cancelled.
+		// Still collect the messages so workers cannot block on send, then join
+		// before GDI+ is shut down.
+		if let Some(rx) = self.rx.take() {
+			while rx.recv().is_ok() {}
+		}
+		for handle in self.handles.drain(..) {
+			let _ = handle.join();
+		}
+	}
+}
+
+/// Start decoding unique (path, monitor size) wallpapers that are not already
+/// in the cache. The main thread keeps scanning/building while the workers
+/// decode; call `finish` before the Apps ask `cached` for them.
+pub fn start_preload(requests: Vec<Request>) -> Preload {
+	let fit = desktop_fit();
+	let mut keys: Vec<LoadKey> = Vec::new();
+	for request in requests {
+		let stamp = file_stamp(&request.path);
+		let key = LoadKey {
+			path: request.path,
+			stamp,
+			width: request.width,
+			height: request.height,
+			fit,
+		};
+		if keys.iter().any(|existing| {
+			existing.path == key.path
+			&& existing.stamp == key.stamp
+			&& existing.width == key.width
+			&& existing.height == key.height
+			&& existing.fit == key.fit
+		}) {
+			continue;
+		}
+		let cached = CACHE.with(|cache| cache.borrow().iter().any(|entry| key.matches(entry)));
+		if !cached {
+			keys.push(key);
+		}
+	}
+
+	let (tx, rx) = mpsc::channel();
+	let mut handles = Vec::with_capacity(keys.len());
+	crate::ui::debug_log(&format!(
+		"wallpaper preload: {} unique image(s)",
+		keys.len()
+	));
+	for (i, key) in keys.iter().enumerate() {
+		let path = key.path.clone();
+		let (width, height) = (key.width, key.height);
+		let tx = tx.clone();
+		handles.push(thread::spawn(move || {
+			let loaded = Wallpaper::load(&path, width, height, fit);
+			let _ = tx.send((i, loaded));
+		}));
+	}
+	drop(tx);
+
+	Preload {
+		rx: Some(rx),
+		handles,
+		keys,
+		finished: false,
+	}
 }
 
 impl Drop for Wallpaper {

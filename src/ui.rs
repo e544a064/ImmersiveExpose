@@ -1,7 +1,9 @@
 //! The full-screen overlay: state machine, animation, painting and input.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crate::desktops::Desktops;
@@ -98,7 +100,7 @@ struct Thumb {
 	/// Current animated rectangle.
 	cur: Rect,
 	dwm: Option<HTHUMBNAIL>,
-	capture: Option<Capture>,
+	capture: Option<Rc<Capture>>,
 }
 
 impl Drop for Thumb {
@@ -292,7 +294,7 @@ struct MiniThumb {
 	/// Scaled-down position inside the miniature card (screen coordinates).
 	rect: Rect,
 	dwm: Option<HTHUMBNAIL>,
-	capture: Option<Capture>,
+	capture: Option<Rc<Capture>>,
 }
 
 impl Drop for MiniThumb {
@@ -411,6 +413,60 @@ struct AppContext<'a> {
 	settings: &'a Settings,
 	gdiplus: bool,
 	desktops: &'a Desktops,
+	captures: PreparedCaptures,
+}
+
+/// Snapshot images prepared in parallel before the overlays are built.
+type PreparedCaptures = Rc<HashMap<HWND, Option<Rc<Capture>>>>;
+
+fn prepared_capture(
+	captures: &HashMap<HWND, Option<Rc<Capture>>>,
+	hwnd: HWND,
+) -> Option<Rc<Capture>> {
+	// An explicit `None` means a worker already tried and failed; do not run
+	// PrintWindow again for it.
+	match captures.get(&hwnd) {
+		Some(capture) => capture.clone(),
+		None => Capture::grab(hwnd).map(Rc::new),
+	}
+}
+
+/// Grab snapshots for all minimised windows in parallel. `PrintWindow` can be
+/// slow, so a few workers share the batch and overlap the wallpaper decode.
+fn grab_captures(hwnds: Vec<HWND>) -> HashMap<HWND, Option<Rc<Capture>>> {
+	let mut out: HashMap<HWND, Option<Rc<Capture>>> =
+		hwnds.iter().map(|hwnd| (*hwnd, None)).collect();
+	if hwnds.is_empty() {
+		return out;
+	}
+	let started = Instant::now();
+	let workers = hwnds.len().min(4);
+	let chunk = hwnds.len().div_ceil(workers);
+	let (tx, rx) = mpsc::channel();
+	let mut handles = Vec::with_capacity(workers);
+	for slice in hwnds.chunks(chunk) {
+		let tx = tx.clone();
+		let slice = slice.to_vec();
+		handles.push(std::thread::spawn(move || {
+			for hwnd in slice {
+				let capture = Capture::grab(hwnd);
+				let _ = tx.send((hwnd, capture));
+			}
+		}));
+	}
+	drop(tx);
+	for (hwnd, capture) in rx {
+		out.insert(hwnd, capture.map(Rc::new));
+	}
+	for handle in handles {
+		let _ = handle.join();
+	}
+	debug_log(&format!(
+		"captures: {} window(s), {workers} worker(s), {:.1}ms",
+		hwnds.len(),
+		started.elapsed().as_secs_f64() * 1000.0
+	));
+	out
 }
 
 pub struct App {
@@ -425,6 +481,8 @@ pub struct App {
 	view: usize,
 	/// True when GDI+ was started (used for the antialiased close button).
 	gdiplus: bool,
+	/// Snapshots grabbed in parallel before this overlay was built.
+	prepared_captures: PreparedCaptures,
 	thumbs: Vec<Thumb>,
 	minis: Vec<DesktopMini>,
 	anim: Option<Anim>,
@@ -948,17 +1006,55 @@ pub fn run(settings: Settings, gate: Option<Gate>) -> Result<Open, String> {
 	// One scan for every monitor; each overlay only gets the windows that sit
 	// on its own screen.
 	let desktops = Desktops::load();
+
+	// Start GDI+ and the wallpaper decoders early; they run while the window
+	// scan and the snapshot captures are happening.
+	let gdiplus = crate::wallpaper::Gdiplus::start();
+	let wallpaper_requests = if gdiplus.is_some() {
+		let mut requests = Vec::new();
+		for screen in &monitors {
+			let (width, height) = (screen.w() as i32, screen.h() as i32);
+			for i in 0..desktops.list.len() {
+				if let Some(path) = desktops.wallpaper_path(i) {
+					requests.push(crate::wallpaper::Request {
+						path,
+						width,
+						height,
+					});
+				}
+			}
+		}
+		requests
+	} else {
+		Vec::new()
+	};
+	let preload = crate::wallpaper::start_preload(wallpaper_requests);
+
 	let pid = unsafe { GetCurrentProcessId() };
 	let scan = topwin::scan(&desktops, pid, unsafe { GetConsoleWindow() });
 	let view = (
 		settings.start_view.unwrap_or(desktops.current)
 		. min(desktops.list.len().saturating_sub(1))
 	);
+	let iconic_hwnds: Vec<HWND> = (
+		scan
+		. windows
+		. iter()
+		. filter(|w| w.iconic)
+		. map(|w| w.hwnd)
+		. collect()
+	);
 	let mut buckets: Vec<Vec<WinInfo>> = (0..monitors.len()).map(|_| Vec::new()).collect();
 	for win in scan.windows {
 		let monitor = monitor_of(&monitors, win.rect);
 		buckets[monitor].push(win);
 	}
+	if gate_cancelled(&gate) {
+		preload.finish();
+		return Ok(Open::Cancelled);
+	}
+	let captures: PreparedCaptures = Rc::new(grab_captures(iconic_hwnds));
+	preload.finish();
 	if gate_cancelled(&gate) {
 		return Ok(Open::Cancelled);
 	}
@@ -982,13 +1078,13 @@ pub fn run(settings: Settings, gate: Option<Gate>) -> Result<Open, String> {
 		return Err("RegisterClassExW failed".into());
 	}
 
-	let gdiplus = crate::wallpaper::Gdiplus::start();
 	// One desktop manager and one COM switcher for the whole session; every
 	// monitor gets a small snapshot of the list plus shared Rc handles.
 	let ctx = AppContext {
 		settings: &settings,
 		gdiplus: gdiplus.is_some(),
 		desktops: &desktops,
+		captures,
 	};
 	let mut apps: Vec<App> = Vec::with_capacity(monitors.len());
 	let mut hwnds: Vec<HWND> = Vec::with_capacity(monitors.len());
@@ -1173,6 +1269,7 @@ impl App {
 			all: windows,
 			view,
 			gdiplus: can_load_wallpaper,
+			prepared_captures: ctx.captures.clone(),
 			thumbs: Vec::new(),
 			minis: Vec::new(),
 			anim: None,
@@ -1300,6 +1397,7 @@ impl App {
 		self.minis.clear();
 		self.hover_mini = None;
 		self.hover_card = None;
+		let prepared = self.prepared_captures.clone();
 
 		let aspect_scale = 1.0;
 		let mut budget = 240usize;
@@ -1360,11 +1458,11 @@ impl App {
 				};
 				if budget > 0 {
 					if w.iconic {
-						t.capture = Capture::grab(w.hwnd);
+						t.capture = prepared_capture(&prepared, w.hwnd);
 					} else {
 						t.dwm = thumbs::register(self.hwnd, w.hwnd);
 						if t.dwm.is_none() {
-							t.capture = Capture::grab(w.hwnd);
+							t.capture = prepared_capture(&prepared, w.hwnd);
 						}
 					}
 					if t.dwm.is_some() || t.capture.is_some() {
@@ -1634,6 +1732,7 @@ impl App {
 	fn build_thumbs(&mut self) -> (Vec<Rect>, Vec<Rect>) {
 		self.thumbs.clear();
 		self.hover_thumb = None;
+		let prepared = self.prepared_captures.clone();
 
 		let view = self.view;
 		let mut wins: Vec<&WinInfo> = (
@@ -1695,7 +1794,7 @@ impl App {
 			if w.iconic {
 				// DWM does not always render a live thumbnail for minimised
 				// windows, so keep a snapshot as a fallback.
-				t.capture = Capture::grab(w.hwnd);
+				t.capture = prepared_capture(&prepared, w.hwnd);
 			}
 			self.thumbs.push(t);
 		}
@@ -2317,6 +2416,7 @@ impl App {
 	/// `opacity` and `iconic_opacity` are the initial DWM thumbnail opacities
 	/// for ordinary and minimised windows respectively.
 	fn restack_thumbnails(&mut self, front: Option<usize>, opacity: u8, iconic_opacity: u8) {
+		let prepared = self.prepared_captures.clone();
 		for t in self.thumbs.iter_mut() {
 			if let Some(h) = t.dwm.take() {
 				thumbs::unregister(h);
@@ -2341,7 +2441,7 @@ impl App {
 					if t.capture.is_none() {
 						t.dwm = thumbs::register(self.hwnd, t.win.hwnd);
 						if t.dwm.is_none() {
-							t.capture = Capture::grab(t.win.hwnd);
+							t.capture = prepared_capture(&prepared, t.win.hwnd);
 						}
 					}
 					if let Some(h) = t.dwm {
